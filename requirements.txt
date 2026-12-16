@@ -1,0 +1,2 @@
+# Pure Python standard library agent (no external pip packages required).
+# Tested with Python 3.15.2.

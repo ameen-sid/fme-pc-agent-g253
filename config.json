@@ -1,0 +1,11 @@
+{
+  "machine_id": "C&C-02",
+  "machine_name": "Auto Crimping Machine C&C 02",
+  "server_url": "http://192.168.90.19:3000/api/man-machine-interlink/machine-status",
+  "data_dir": "D:\\komax\\Data",
+  "process_name": "MIControllerSS_SWL.exe",
+  "require_process": false,
+  "heartbeat_interval_sec": 2.0,
+  "poll_interval_sec": 1.0,
+  "request_timeout_sec": 3.0
+}
