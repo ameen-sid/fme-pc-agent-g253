@@ -426,12 +426,12 @@ class G253Tracker:
             if power_state != 2 or ms_code in (0, 1):
                 self.log_status = "POWER_OFF"
                 self.state_name = f"PowerOff({ms_code})"
-            elif ms_code >= 3:
+            elif ms_code == 2:
                 self.log_status = "RUNNING"
-                self.state_name = f"Running({ms_code})"
+                self.state_name = "Running"
             else:
                 self.log_status = "IDLE"
-                self.state_name = "Ready" if ms_code == 2 else f"Idle({ms_code})"
+                self.state_name = f"Stop({ms_code})"
 
             self.state_code = ms_code
             self.last_event = f"MachineState={ms_code}, PowerState={power_state}"
