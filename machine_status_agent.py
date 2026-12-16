@@ -53,6 +53,7 @@ BACKOFF_MAX_SEC = 60.0
 stop_event = threading.Event()
 
 RE_WIRE_USED = re.compile(r"<WPCS-Counter Check>\s+OnWireUsed\b")
+RE_TRACE_UPTIME = re.compile(r"^\d+\.\s+(\d+(?:\.\d+)?)s\b")
 
 
 def now_str() -> str:
@@ -294,14 +295,50 @@ class G253Tracker:
             except (OSError, ValueError, TypeError):
                 pass
         else:
-            # First run on this day: start tailing TraceGates.txt from end so historical lines aren't misattributed
-            tg = self.data_dir / "TraceGate" / "TopWin" / "TraceGates.txt"
-            if tg.exists():
-                try:
-                    self.trace_offset = tg.stat().st_size
-                    self.trace_size = self.trace_offset
-                except OSError:
-                    pass
+            self._backfill_trace_for_day(prod_date_str)
+            self._save_daily_state()
+
+    def _backfill_trace_for_day(self, prod_date_str: str) -> None:
+        """Reconstruct today's (06:00->06:00) OnWireUsed counts per shift on first startup."""
+        tg = self.data_dir / "TraceGate" / "TopWin" / "TraceGates.txt"
+        if not tg.exists():
+            return
+        try:
+            st = tg.stat()
+            self.trace_offset = st.st_size
+            self.trace_size = st.st_size
+            mtime_dt = datetime.fromtimestamp(st.st_mtime)
+            lines = tg.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return
+
+        last_u = None
+        for line in reversed(lines):
+            m = RE_TRACE_UPTIME.match(line)
+            if m:
+                last_u = float(m.group(1))
+                break
+        if last_u is None:
+            return
+
+        prev_u = last_u
+        one_hr_ago = datetime.now() - timedelta(hours=1)
+        for line in reversed(lines):
+            m = RE_TRACE_UPTIME.match(line)
+            if not m:
+                continue
+            u = float(m.group(1))
+            if u > prev_u + 5.0:
+                break
+            prev_u = u
+            ev_dt = mtime_dt - timedelta(seconds=(last_u - u))
+            ev_prod, ev_shift = get_prod_date_and_shift(ev_dt)
+            if ev_prod < prod_date_str:
+                break
+            if ev_prod == prod_date_str and RE_WIRE_USED.search(line):
+                self.shifts[ev_shift]["production_count"] += 1
+                if ev_dt >= one_hr_ago:
+                    self._crimp_times.appendleft(ev_dt)
 
     def _save_daily_state(self) -> None:
         if not self.current_date:
