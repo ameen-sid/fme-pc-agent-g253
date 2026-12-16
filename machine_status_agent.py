@@ -278,6 +278,8 @@ class G253Tracker:
         self.trace_size = 0
 
         sf = self._state_file_for(prod_date_str)
+        loaded_prod = 0
+        backfilled_done = False
         if sf.exists():
             try:
                 saved = json.loads(sf.read_text(encoding="utf-8"))
@@ -292,25 +294,32 @@ class G253Tracker:
                         for k, v in saved.get("quality_baselines", {}).items()
                         if isinstance(v, list) and len(v) == 2
                     }
+                    loaded_prod = sum(int(self.shifts[s]["production_count"]) for s in ("A", "B", "C"))
+                    backfilled_done = bool(saved.get("backfilled_from_trace", False))
             except (OSError, ValueError, TypeError):
                 pass
-        else:
+
+        if loaded_prod == 0 or not backfilled_done:
+            saved_counts = {s: int(self.shifts[s]["production_count"]) for s in ("A", "B", "C")}
+            for s in ("A", "B", "C"):
+                self.shifts[s]["production_count"] = 0
             self._backfill_trace_for_day(prod_date_str)
+            for s in ("A", "B", "C"):
+                self.shifts[s]["production_count"] = max(
+                    saved_counts[s],
+                    int(self.shifts[s]["production_count"]),
+                )
             self._save_daily_state()
 
-    def _backfill_trace_for_day(self, prod_date_str: str) -> None:
-        """Reconstruct today's (06:00->06:00) OnWireUsed counts per shift on first startup."""
-        tg = self.data_dir / "TraceGate" / "TopWin" / "TraceGates.txt"
-        if not tg.exists():
-            return
+    def _backfill_one_trace_file(self, path: Path, prod_date_str: str) -> int:
+        if not path.exists():
+            return 0
         try:
-            st = tg.stat()
-            self.trace_offset = st.st_size
-            self.trace_size = st.st_size
+            st = path.stat()
             mtime_dt = datetime.fromtimestamp(st.st_mtime)
-            lines = tg.read_text(encoding="utf-8", errors="replace").splitlines()
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
         except OSError:
-            return
+            return 0
 
         last_u = None
         for line in reversed(lines):
@@ -319,9 +328,13 @@ class G253Tracker:
                 last_u = float(m.group(1))
                 break
         if last_u is None:
-            return
+            return 0
 
+        session_end_u = last_u
+        session_end_dt = mtime_dt
         prev_u = last_u
+        prev_ev_dt = mtime_dt
+        added = 0
         one_hr_ago = datetime.now() - timedelta(hours=1)
         for line in reversed(lines):
             m = RE_TRACE_UPTIME.match(line)
@@ -329,16 +342,44 @@ class G253Tracker:
                 continue
             u = float(m.group(1))
             if u > prev_u + 5.0:
-                break
+                # TopWin restarted mid-day; anchor the earlier session to prev_ev_dt.
+                session_end_u = u
+                session_end_dt = prev_ev_dt
             prev_u = u
-            ev_dt = mtime_dt - timedelta(seconds=(last_u - u))
+            ev_dt = session_end_dt - timedelta(seconds=(session_end_u - u))
+            prev_ev_dt = ev_dt
             ev_prod, ev_shift = get_prod_date_and_shift(ev_dt)
             if ev_prod < prod_date_str:
                 break
             if ev_prod == prod_date_str and RE_WIRE_USED.search(line):
                 self.shifts[ev_shift]["production_count"] += 1
+                added += 1
                 if ev_dt >= one_hr_ago:
                     self._crimp_times.appendleft(ev_dt)
+        return added
+
+    def _backfill_trace_for_day(self, prod_date_str: str) -> None:
+        """Reconstruct today's (06:00->06:00) OnWireUsed counts per shift on first startup."""
+        trace_dir = self.data_dir / "TraceGate" / "TopWin"
+        tg_back = trace_dir / "TraceGatesBack.txt"
+        tg = trace_dir / "TraceGates.txt"
+
+        if tg_back.exists():
+            try:
+                back_prod, _ = get_prod_date_and_shift(datetime.fromtimestamp(tg_back.stat().st_mtime))
+                if back_prod >= prod_date_str:
+                    self._backfill_one_trace_file(tg_back, prod_date_str)
+            except OSError:
+                pass
+
+        if tg.exists():
+            try:
+                st = tg.stat()
+                self.trace_offset = st.st_size
+                self.trace_size = st.st_size
+            except OSError:
+                pass
+            self._backfill_one_trace_file(tg, prod_date_str)
 
     def _save_daily_state(self) -> None:
         if not self.current_date:
@@ -346,6 +387,7 @@ class G253Tracker:
         sf = self._state_file_for(self.current_date)
         payload = {
             "prod_date": self.current_date,
+            "backfilled_from_trace": True,
             "shifts": self.shifts,
             "trace_offset": self.trace_offset,
             "trace_size": self.trace_size,
@@ -384,7 +426,7 @@ class G253Tracker:
             if power_state != 2 or ms_code in (0, 1):
                 self.log_status = "POWER_OFF"
                 self.state_name = f"PowerOff({ms_code})"
-            elif ms_code >= 4:
+            elif ms_code >= 3:
                 self.log_status = "RUNNING"
                 self.state_name = f"Running({ms_code})"
             else:
